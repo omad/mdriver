@@ -1,4 +1,3 @@
-use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::sync::LazyLock;
@@ -72,6 +71,14 @@ enum ListItemType {
     Ordered,
 }
 
+struct ListItemInfo {
+    indent: usize,
+    item_type: ListItemType,
+    marker_width: usize,
+    spaces_after: usize,
+    ordered_start: Option<usize>,
+}
+
 /// Image protocol for rendering images
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum ImageProtocol {
@@ -105,8 +112,8 @@ pub struct StreamingParser {
     pending_citations: RefCell<Vec<(usize, String, String)>>,
     /// Next citation number to assign
     next_citation_number: RefCell<usize>,
-    /// Dedent upcoming lines (used for list continuations after fenced blocks)
-    pending_dedent: Option<usize>,
+    /// Pending list continuation indent after fenced blocks: (content_indent, render_indent)
+    pending_list_continuation: Option<(usize, usize)>,
 }
 
 /// Calculate the default output width: min(terminal_width, 80)
@@ -121,7 +128,8 @@ enum ParserState {
     Ready,
     InParagraph,
     InIndentedParagraph {
-        indent: usize,
+        render_indent: usize,
+        content_indent: usize,
     },
     InCodeBlock {
         info: String,
@@ -144,7 +152,8 @@ enum BlockBuilder {
     },
     IndentedParagraph {
         lines: Vec<String>,
-        indent: usize,
+        render_indent: usize,
+        content_indent: usize,
     },
     CodeBlock {
         lines: Vec<String>,
@@ -153,6 +162,8 @@ enum BlockBuilder {
     },
     List {
         items: Vec<(usize, ListItemType, String)>, // (indentation_level, type, content)
+        content_indent: usize,
+        render_indent: usize,
     },
     Table {
         header: Vec<String>,
@@ -207,7 +218,7 @@ impl StreamingParser {
             link_definitions: HashMap::new(),
             pending_citations: RefCell::new(Vec::new()),
             next_citation_number: RefCell::new(1),
-            pending_dedent: None,
+            pending_list_continuation: None,
         }
     }
 
@@ -226,7 +237,7 @@ impl StreamingParser {
             link_definitions: HashMap::new(),
             pending_citations: RefCell::new(Vec::new()),
             next_citation_number: RefCell::new(1),
-            pending_dedent: None,
+            pending_list_continuation: None,
         }
     }
 
@@ -429,56 +440,17 @@ impl StreamingParser {
     }
 
     fn process_line(&mut self, line: &str) -> Option<String> {
-        let line = if matches!(self.state, ParserState::InCodeBlock { .. }) {
-            Cow::Borrowed(line)
-        } else {
-            self.maybe_dedent_line(line)
-        };
-
         match &self.state {
-            ParserState::Ready => self.handle_ready_state(line.as_ref()),
-            ParserState::InParagraph => self.handle_in_paragraph(line.as_ref()),
-            ParserState::InIndentedParagraph { .. } => self.handle_in_indented_paragraph(line.as_ref()),
-            ParserState::InCodeBlock { .. } => self.handle_in_code_block(line.as_ref()),
-            ParserState::InList => self.handle_in_list(line.as_ref()),
-            ParserState::InListAfterBlank => self.handle_in_list_after_blank(line.as_ref()),
-            ParserState::InTable => self.handle_in_table(line.as_ref()),
-            ParserState::InBlockquote { .. } => self.handle_in_blockquote(line.as_ref()),
-        }
-    }
-
-    fn maybe_dedent_line<'a>(&mut self, line: &'a str) -> Cow<'a, str> {
-        let Some(dedent) = self.pending_dedent else {
-            return Cow::Borrowed(line);
-        };
-
-        let trimmed = line.trim_end_matches('\n');
-        if trimmed.is_empty() {
-            return Cow::Borrowed(line);
-        }
-
-        let leading_spaces = trimmed.len() - trimmed.trim_start_matches(' ').len();
-        if leading_spaces < dedent {
-            self.pending_dedent = None;
-            return Cow::Borrowed(line);
-        }
-
-        let bytes = line.as_bytes();
-        let mut idx = 0;
-        let mut removed = 0;
-        while idx < bytes.len() && removed < dedent {
-            if bytes[idx] == b' ' {
-                idx += 1;
-                removed += 1;
-            } else {
-                break;
+            ParserState::Ready => self.handle_ready_state(line),
+            ParserState::InParagraph => self.handle_in_paragraph(line),
+            ParserState::InIndentedParagraph { .. } => {
+                self.handle_in_indented_paragraph(line)
             }
-        }
-
-        if removed == dedent {
-            Cow::Owned(line[idx..].to_string())
-        } else {
-            Cow::Borrowed(line)
+            ParserState::InCodeBlock { .. } => self.handle_in_code_block(line),
+            ParserState::InList => self.handle_in_list(line),
+            ParserState::InListAfterBlank => self.handle_in_list_after_blank(line),
+            ParserState::InTable => self.handle_in_table(line),
+            ParserState::InBlockquote { .. } => self.handle_in_blockquote(line),
         }
     }
 
@@ -498,21 +470,33 @@ impl StreamingParser {
 
         // If we're in a list continuation after a fenced block, treat indented content
         // as a standalone paragraph (no bullet) but keep the visual indent.
-        if let Some(indent) = self.pending_dedent {
+        if let Some((content_indent, render_indent)) = self.pending_list_continuation {
+            let leading_spaces = trimmed.len() - trimmed.trim_start_matches(' ').len();
+            let list_item = self.parse_list_item(trimmed);
             let starts_new_block = self.parse_atx_heading(trimmed).is_some()
                 || self.parse_code_fence(trimmed).is_some()
                 || self.parse_blockquote_marker(trimmed).is_some()
                 || self.is_horizontal_rule(trimmed)
-                || self.parse_list_item(trimmed).is_some()
+                || list_item.is_some()
                 || self.parse_link_definition(trimmed).is_some();
 
-            if !starts_new_block {
-                self.state = ParserState::InIndentedParagraph { indent };
-                self.current_block = BlockBuilder::IndentedParagraph {
-                    lines: vec![trimmed.to_string()],
-                    indent,
+            if leading_spaces >= content_indent && !starts_new_block {
+                let stripped = self.strip_indent(trimmed, content_indent);
+                self.state = ParserState::InIndentedParagraph {
+                    render_indent,
+                    content_indent,
                 };
+                self.current_block = BlockBuilder::IndentedParagraph {
+                    lines: vec![stripped],
+                    render_indent,
+                    content_indent,
+                };
+                self.pending_list_continuation = None;
                 return None;
+            }
+
+            if leading_spaces < content_indent || starts_new_block {
+                self.pending_list_continuation = None;
             }
         }
 
@@ -555,10 +539,15 @@ impl StreamingParser {
         }
 
         // Check for list item (- or digit.)
-        if let Some((indent, item_type)) = self.parse_list_item(trimmed) {
+        if let Some(info) = self.parse_list_item(trimmed) {
+            let content_indent = info.indent + info.marker_width + info.spaces_after;
+            let nesting_level = info.indent / 4;
+            let render_indent = nesting_level * 2 + 4;
             self.state = ParserState::InList;
             self.current_block = BlockBuilder::List {
-                items: vec![(indent, item_type, trimmed.to_string())],
+                items: vec![(info.indent, info.item_type, trimmed.to_string())],
+                content_indent,
+                render_indent,
             };
             return None;
         }
@@ -602,12 +591,16 @@ impl StreamingParser {
         }
 
         // Block starters should end the current paragraph even without a blank line
+        let list_item = self.parse_list_item(trimmed);
+        let list_interrupts = list_item.as_ref().map_or(false, |info| {
+            info.item_type == ListItemType::Unordered || info.ordered_start == Some(1)
+        });
         let starts_new_block = self.is_html_comment_line(trimmed)
             || self.parse_atx_heading(trimmed).is_some()
             || self.parse_code_fence(trimmed).is_some()
             || self.parse_blockquote_marker(trimmed).is_some()
             || self.is_horizontal_rule(trimmed)
-            || self.parse_list_item(trimmed).is_some()
+            || list_interrupts
             || self.parse_link_definition(trimmed).is_some();
 
         if starts_new_block {
@@ -654,12 +647,16 @@ impl StreamingParser {
         }
 
         // Check if this might be a block starter; end paragraph before it
+        let list_item = self.parse_list_item(trimmed);
+        let list_interrupts = list_item.as_ref().map_or(false, |info| {
+            info.item_type == ListItemType::Unordered || info.ordered_start == Some(1)
+        });
         let starts_new_block = self.is_html_comment_line(trimmed)
             || self.parse_atx_heading(trimmed).is_some()
             || self.parse_code_fence(trimmed).is_some()
             || self.parse_blockquote_marker(trimmed).is_some()
             || self.is_horizontal_rule(trimmed)
-            || self.parse_list_item(trimmed).is_some()
+            || list_interrupts
             || self.parse_link_definition(trimmed).is_some();
 
         if starts_new_block {
@@ -672,8 +669,32 @@ impl StreamingParser {
             };
         }
 
-        if let BlockBuilder::IndentedParagraph { lines, .. } = &mut self.current_block {
-            lines.push(trimmed.to_string());
+        if let BlockBuilder::IndentedParagraph {
+            lines,
+            content_indent,
+            ..
+        } = &mut self.current_block
+        {
+            let stripped = {
+                let bytes = trimmed.as_bytes();
+                let mut idx = 0;
+                let mut removed = 0;
+                while idx < bytes.len() && removed < *content_indent {
+                    if bytes[idx] == b' ' {
+                        idx += 1;
+                        removed += 1;
+                    } else {
+                        break;
+                    }
+                }
+
+                if removed == *content_indent {
+                    trimmed[idx..].to_string()
+                } else {
+                    trimmed.to_string()
+                }
+            };
+            lines.push(stripped);
         }
         None
     }
@@ -734,36 +755,56 @@ impl StreamingParser {
         }
 
         // Check if it's another list item
-        if let Some((indent, item_type)) = self.parse_list_item(trimmed) {
-            if let BlockBuilder::List { items } = &mut self.current_block {
-                items.push((indent, item_type, trimmed.to_string()));
+        if let Some(info) = self.parse_list_item(trimmed) {
+            if let BlockBuilder::List { items, .. } = &mut self.current_block {
+                items.push((info.indent, info.item_type, trimmed.to_string()));
             }
             return None;
         }
 
-        // Check if this is indented content (4+ spaces) - could be list continuation or code fence
+        // Check if this is indented content - could be list continuation or code fence
         let leading_spaces = trimmed.len() - trimmed.trim_start().len();
-        if leading_spaces >= 4 {
-            let after_indent = &trimmed[4..];
-            if let Some((info, fence, fence_indent)) = self.parse_code_fence(after_indent) {
-                // This is a code fence inside the list - emit the list first
-                let emission = self.emit_current_block();
-                // Then transition to code block state with 4-space + fence indent offset
-                self.state = ParserState::InCodeBlock {
-                    info: info.clone(),
-                    fence: fence.clone(),
-                    indent_offset: 4 + fence_indent,
-                };
-                self.current_block = BlockBuilder::CodeBlock {
-                    lines: Vec::new(),
-                    info,
-                };
-                self.pending_dedent = Some(4);
-                return emission;
-            } else {
-                // Indented content that's not a code fence - it's list continuation (e.g., multi-paragraph item)
-                // Just ignore it and stay in the list
-                return None;
+        if let BlockBuilder::List {
+            content_indent,
+            render_indent,
+            ..
+        } = &self.current_block
+        {
+            let content_indent = *content_indent;
+            let render_indent = *render_indent;
+
+            if leading_spaces >= content_indent && !trimmed.is_empty() {
+                let after_indent = &trimmed[content_indent..];
+                if let Some((info, fence, fence_indent)) = self.parse_code_fence(after_indent) {
+                    // This is a code fence inside the list - emit the list first
+                    let emission = self.emit_current_block();
+                    // Then transition to code block state with list indent + fence indent offset
+                    self.state = ParserState::InCodeBlock {
+                        info: info.clone(),
+                        fence: fence.clone(),
+                        indent_offset: content_indent + fence_indent,
+                    };
+                    self.current_block = BlockBuilder::CodeBlock {
+                        lines: Vec::new(),
+                        info,
+                    };
+                    self.pending_list_continuation = Some((content_indent, render_indent));
+                    return emission;
+                } else {
+                    // Indented content that's not a code fence - list continuation paragraph
+                    let emission = self.emit_current_block();
+                    let stripped = self.strip_indent(trimmed, content_indent);
+                    self.state = ParserState::InIndentedParagraph {
+                        render_indent,
+                        content_indent,
+                    };
+                    self.current_block = BlockBuilder::IndentedParagraph {
+                        lines: vec![stripped],
+                        render_indent,
+                        content_indent,
+                    };
+                    return emission;
+                }
             }
         }
 
@@ -784,13 +825,13 @@ impl StreamingParser {
         let trimmed = line.trim_end_matches('\n');
 
         // Check if it's another list item
-        if let Some((_, new_type)) = self.parse_list_item(trimmed) {
+        if let Some(info) = self.parse_list_item(trimmed) {
             // Check if it's the same type as the current list
-            if let BlockBuilder::List { items } = &self.current_block {
+            if let BlockBuilder::List { items, .. } = &self.current_block {
                 if !items.is_empty() {
                     let (_, current_type, _) = &items[0];
                     // If same type, continue the list
-                    if *current_type == new_type {
+                    if *current_type == info.item_type {
                         self.state = ParserState::InList;
                         return self.handle_in_list(line);
                     }
@@ -806,12 +847,14 @@ impl StreamingParser {
             };
         }
 
-        // Check if it's indented content (4+ spaces) - list continuation
+        // Check if it's indented content - list continuation
         let leading_spaces = trimmed.len() - trimmed.trim_start().len();
-        if leading_spaces >= 4 && !trimmed.is_empty() {
-            // This is list continuation - go back to InList and process it
-            self.state = ParserState::InList;
-            return self.handle_in_list(line);
+        if let BlockBuilder::List { content_indent, .. } = &self.current_block {
+            if leading_spaces >= *content_indent && !trimmed.is_empty() {
+                // This is list continuation - go back to InList and process it
+                self.state = ParserState::InList;
+                return self.handle_in_list(line);
+            }
         }
 
         // Otherwise (blank line, non-indented content, or anything else), emit the list
@@ -1128,7 +1171,27 @@ impl StreamingParser {
         Some((label.to_string(), url.to_string(), title))
     }
 
-    fn parse_list_item(&self, line: &str) -> Option<(usize, ListItemType)> {
+    fn strip_indent(&self, line: &str, indent: usize) -> String {
+        let bytes = line.as_bytes();
+        let mut idx = 0;
+        let mut removed = 0;
+        while idx < bytes.len() && removed < indent {
+            if bytes[idx] == b' ' {
+                idx += 1;
+                removed += 1;
+            } else {
+                break;
+            }
+        }
+
+        if removed == indent {
+            line[idx..].to_string()
+        } else {
+            line.to_string()
+        }
+    }
+
+    fn parse_list_item(&self, line: &str) -> Option<ListItemInfo> {
         // GFM: 0-3 spaces for top-level, but nested lists can have more indentation
         // For simplicity, we allow up to 12 spaces (3 levels of nesting at 4 spaces each)
         let leading_spaces = line.len() - line.trim_start().len();
@@ -1138,30 +1201,58 @@ impl StreamingParser {
         }
 
         let trimmed = line.trim_start();
+        if trimmed.is_empty() {
+            return None;
+        }
 
         // Check for bullet list markers: -, +, *
         for marker in ['-', '+', '*'] {
             if trimmed.starts_with(marker) {
                 let rest = &trimmed[1..];
                 // Must be followed by 1-4 spaces
-                let spaces = rest.len() - rest.trim_start().len();
-                if (1..=4).contains(&spaces) && !rest.trim_start().is_empty() {
-                    return Some((leading_spaces, ListItemType::Unordered));
+                let spaces = rest
+                    .chars()
+                    .take_while(|c| *c == ' ' || *c == '\t')
+                    .count();
+                if (1..=4).contains(&spaces) && !rest[spaces..].trim_start().is_empty() {
+                    return Some(ListItemInfo {
+                        indent: leading_spaces,
+                        item_type: ListItemType::Unordered,
+                        marker_width: 1,
+                        spaces_after: spaces,
+                        ordered_start: None,
+                    });
                 }
             }
         }
 
         // Check for ordered list: digit(s) followed by "." and 1-4 spaces
-        if let Some(dot_pos) = trimmed.find('.') {
-            if dot_pos > 0 && dot_pos < trimmed.len() - 1 {
-                let before_dot = &trimmed[..dot_pos];
-                let after_dot = &trimmed[dot_pos + 1..];
-                let spaces = after_dot.len() - after_dot.trim_start().len();
-                if before_dot.chars().all(|c| c.is_ascii_digit())
-                    && (1..=4).contains(&spaces)
-                    && !after_dot.trim_start().is_empty()
+        let mut digits_len = 0;
+        for ch in trimmed.chars() {
+            if ch.is_ascii_digit() {
+                digits_len += 1;
+            } else {
+                break;
+            }
+        }
+        if digits_len > 0 && digits_len < trimmed.len() {
+            let marker = trimmed.chars().nth(digits_len)?;
+            if marker == '.' || marker == ')' {
+                let after_marker = &trimmed[digits_len + 1..];
+                let spaces = after_marker
+                    .chars()
+                    .take_while(|c| *c == ' ' || *c == '\t')
+                    .count();
+                if (1..=4).contains(&spaces) && !after_marker[spaces..].trim_start().is_empty()
                 {
-                    return Some((leading_spaces, ListItemType::Ordered));
+                    let number = trimmed[..digits_len].parse::<usize>().ok();
+                    return Some(ListItemInfo {
+                        indent: leading_spaces,
+                        item_type: ListItemType::Ordered,
+                        marker_width: digits_len + 1,
+                        spaces_after: spaces,
+                        ordered_start: number,
+                    });
                 }
             }
         }
@@ -1235,11 +1326,13 @@ impl StreamingParser {
         match block {
             BlockBuilder::None => None,
             BlockBuilder::Paragraph { lines } => Some(self.format_paragraph(&lines)),
-            BlockBuilder::IndentedParagraph { lines, indent } => {
-                Some(self.format_indented_paragraph(&lines, indent))
-            }
+            BlockBuilder::IndentedParagraph {
+                lines,
+                render_indent,
+                ..
+            } => Some(self.format_indented_paragraph(&lines, render_indent)),
             BlockBuilder::CodeBlock { lines, info } => Some(self.format_code_block(&lines, &info)),
-            BlockBuilder::List { items } => Some(self.format_list(&items)),
+            BlockBuilder::List { items, .. } => Some(self.format_list(&items)),
             BlockBuilder::Table {
                 header,
                 alignments,
@@ -1256,7 +1349,7 @@ impl StreamingParser {
             BlockBuilder::Paragraph { lines } => lines.join("\n"),
             BlockBuilder::IndentedParagraph { lines, .. } => lines.join("\n"),
             BlockBuilder::CodeBlock { .. } => String::new(), // Code blocks don't have images
-            BlockBuilder::List { items } => items
+            BlockBuilder::List { items, .. } => items
                 .iter()
                 .map(|(_, _, s)| s.as_str())
                 .collect::<Vec<_>>()
@@ -1472,16 +1565,27 @@ impl StreamingParser {
             let trimmed = item.trim_start();
 
             // Extract the content after the marker
-            let content = if let Some(rest) = trimmed.strip_prefix("- ") {
-                rest
-            } else if let Some(rest) = trimmed.strip_prefix("+ ") {
-                rest
-            } else if let Some(rest) = trimmed.strip_prefix("* ") {
-                rest
-            } else if let Some(dot_pos) = trimmed.find(". ") {
-                &trimmed[dot_pos + 2..]
+            let content = if trimmed.starts_with('-') || trimmed.starts_with('+') || trimmed.starts_with('*') {
+                trimmed[1..].trim_start()
             } else {
-                trimmed
+                let mut digits_len = 0;
+                for ch in trimmed.chars() {
+                    if ch.is_ascii_digit() {
+                        digits_len += 1;
+                    } else {
+                        break;
+                    }
+                }
+                if digits_len > 0 && digits_len < trimmed.len() {
+                    let marker = trimmed.chars().nth(digits_len);
+                    if marker == Some('.') || marker == Some(')') {
+                        trimmed[digits_len + 1..].trim_start()
+                    } else {
+                        trimmed
+                    }
+                } else {
+                    trimmed
+                }
             };
 
             // Use indentation level to determine nesting (each 4 spaces = 1 level)

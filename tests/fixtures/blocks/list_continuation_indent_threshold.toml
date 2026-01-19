@@ -1,0 +1,14 @@
+name = "list-continuation-indent-threshold"
+description = "List continuation requires indentation at least to the list content indent"
+
+[[chunks]]
+input = "*   item\n"
+emit = ""
+
+[[chunks]]
+input = "   cont\n"
+emit = "  • item\n\n"
+
+[[chunks]]
+input = "\n"
+emit = "cont\n\n"

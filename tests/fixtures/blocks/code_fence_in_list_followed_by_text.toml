@@ -2,7 +2,7 @@ name = "code-fence-in-list-followed-by-text"
 description = "Indented list content after a fenced block should be dedented"
 
 [[chunks]]
-input = "* Item\n"
+input = "*   Item\n"
 emit = ""
 
 [[chunks]]

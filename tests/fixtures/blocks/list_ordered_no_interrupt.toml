@@ -1,0 +1,14 @@
+name = "list-ordered-no-interrupt"
+description = "Ordered list items that don't start with 1 should not interrupt paragraphs"
+
+[[chunks]]
+input = "Para\n"
+emit = ""
+
+[[chunks]]
+input = "2. item\n"
+emit = ""
+
+[[chunks]]
+input = "\n"
+emit = "Para 2. item\n\n"
