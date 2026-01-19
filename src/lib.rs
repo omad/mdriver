@@ -527,6 +527,25 @@ impl StreamingParser {
             }
         }
 
+        // Block starters should end the current paragraph even without a blank line
+        let starts_new_block = self.is_html_comment_line(trimmed)
+            || self.parse_atx_heading(trimmed).is_some()
+            || self.parse_code_fence(trimmed).is_some()
+            || self.parse_blockquote_marker(trimmed).is_some()
+            || self.is_horizontal_rule(trimmed)
+            || self.parse_list_item(trimmed).is_some()
+            || self.parse_link_definition(trimmed).is_some();
+
+        if starts_new_block {
+            let emission = self.emit_current_block();
+            let new_emission = self.handle_ready_state(line);
+            return match (emission, new_emission) {
+                (Some(e1), Some(e2)) => Some(format!("{}{}", e1, e2)),
+                (Some(e), None) | (None, Some(e)) => Some(e),
+                (None, None) => None,
+            };
+        }
+
         // Check if this might be a table delimiter row
         if let BlockBuilder::Paragraph { lines } = &self.current_block {
             if lines.len() == 1 && self.is_table_delimiter_row(trimmed) {

@@ -1,0 +1,26 @@
+name = "code-fence-no-blank-lines"
+description = "Code fences should break paragraphs even without blank lines before/after"
+
+[[chunks]]
+input = "Para before.\n"
+emit = ""
+
+[[chunks]]
+input = "```\n"
+emit = "Para before.\n\n"
+
+[[chunks]]
+input = "code\n"
+emit = ""
+
+[[chunks]]
+input = "```\n"
+emit = "    \u001b[38;2;192;197;206mcode\n\u001b[0m\n"
+
+[[chunks]]
+input = "Para after.\n"
+emit = ""
+
+[[chunks]]
+input = "\n"
+emit = "Para after.\n\n"
