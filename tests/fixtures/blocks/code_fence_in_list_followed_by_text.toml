@@ -1,0 +1,26 @@
+name = "code-fence-in-list-followed-by-text"
+description = "Indented list content after a fenced block should be dedented"
+
+[[chunks]]
+input = "* Item\n"
+emit = ""
+
+[[chunks]]
+input = "    ```\n"
+emit = "  • Item\n\n"
+
+[[chunks]]
+input = "    code\n"
+emit = ""
+
+[[chunks]]
+input = "    ```\n"
+emit = "    \u001b[38;2;192;197;206mcode\n\u001b[0m\n"
+
+[[chunks]]
+input = "    Output:\n"
+emit = ""
+
+[[chunks]]
+input = "\n"
+emit = "    Output:\n\n"

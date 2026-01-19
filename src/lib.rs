@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::sync::LazyLock;
@@ -104,6 +105,8 @@ pub struct StreamingParser {
     pending_citations: RefCell<Vec<(usize, String, String)>>,
     /// Next citation number to assign
     next_citation_number: RefCell<usize>,
+    /// Dedent upcoming lines (used for list continuations after fenced blocks)
+    pending_dedent: Option<usize>,
 }
 
 /// Calculate the default output width: min(terminal_width, 80)
@@ -117,6 +120,9 @@ fn default_width() -> usize {
 enum ParserState {
     Ready,
     InParagraph,
+    InIndentedParagraph {
+        indent: usize,
+    },
     InCodeBlock {
         info: String,
         fence: String,
@@ -135,6 +141,10 @@ enum BlockBuilder {
     None,
     Paragraph {
         lines: Vec<String>,
+    },
+    IndentedParagraph {
+        lines: Vec<String>,
+        indent: usize,
     },
     CodeBlock {
         lines: Vec<String>,
@@ -197,6 +207,7 @@ impl StreamingParser {
             link_definitions: HashMap::new(),
             pending_citations: RefCell::new(Vec::new()),
             next_citation_number: RefCell::new(1),
+            pending_dedent: None,
         }
     }
 
@@ -215,6 +226,7 @@ impl StreamingParser {
             link_definitions: HashMap::new(),
             pending_citations: RefCell::new(Vec::new()),
             next_citation_number: RefCell::new(1),
+            pending_dedent: None,
         }
     }
 
@@ -417,14 +429,56 @@ impl StreamingParser {
     }
 
     fn process_line(&mut self, line: &str) -> Option<String> {
+        let line = if matches!(self.state, ParserState::InCodeBlock { .. }) {
+            Cow::Borrowed(line)
+        } else {
+            self.maybe_dedent_line(line)
+        };
+
         match &self.state {
-            ParserState::Ready => self.handle_ready_state(line),
-            ParserState::InParagraph => self.handle_in_paragraph(line),
-            ParserState::InCodeBlock { .. } => self.handle_in_code_block(line),
-            ParserState::InList => self.handle_in_list(line),
-            ParserState::InListAfterBlank => self.handle_in_list_after_blank(line),
-            ParserState::InTable => self.handle_in_table(line),
-            ParserState::InBlockquote { .. } => self.handle_in_blockquote(line),
+            ParserState::Ready => self.handle_ready_state(line.as_ref()),
+            ParserState::InParagraph => self.handle_in_paragraph(line.as_ref()),
+            ParserState::InIndentedParagraph { .. } => self.handle_in_indented_paragraph(line.as_ref()),
+            ParserState::InCodeBlock { .. } => self.handle_in_code_block(line.as_ref()),
+            ParserState::InList => self.handle_in_list(line.as_ref()),
+            ParserState::InListAfterBlank => self.handle_in_list_after_blank(line.as_ref()),
+            ParserState::InTable => self.handle_in_table(line.as_ref()),
+            ParserState::InBlockquote { .. } => self.handle_in_blockquote(line.as_ref()),
+        }
+    }
+
+    fn maybe_dedent_line<'a>(&mut self, line: &'a str) -> Cow<'a, str> {
+        let Some(dedent) = self.pending_dedent else {
+            return Cow::Borrowed(line);
+        };
+
+        let trimmed = line.trim_end_matches('\n');
+        if trimmed.is_empty() {
+            return Cow::Borrowed(line);
+        }
+
+        let leading_spaces = trimmed.len() - trimmed.trim_start_matches(' ').len();
+        if leading_spaces < dedent {
+            self.pending_dedent = None;
+            return Cow::Borrowed(line);
+        }
+
+        let bytes = line.as_bytes();
+        let mut idx = 0;
+        let mut removed = 0;
+        while idx < bytes.len() && removed < dedent {
+            if bytes[idx] == b' ' {
+                idx += 1;
+                removed += 1;
+            } else {
+                break;
+            }
+        }
+
+        if removed == dedent {
+            Cow::Owned(line[idx..].to_string())
+        } else {
+            Cow::Borrowed(line)
         }
     }
 
@@ -440,6 +494,26 @@ impl StreamingParser {
         // These should be silently skipped
         if self.is_html_comment_line(trimmed) {
             return None;
+        }
+
+        // If we're in a list continuation after a fenced block, treat indented content
+        // as a standalone paragraph (no bullet) but keep the visual indent.
+        if let Some(indent) = self.pending_dedent {
+            let starts_new_block = self.parse_atx_heading(trimmed).is_some()
+                || self.parse_code_fence(trimmed).is_some()
+                || self.parse_blockquote_marker(trimmed).is_some()
+                || self.is_horizontal_rule(trimmed)
+                || self.parse_list_item(trimmed).is_some()
+                || self.parse_link_definition(trimmed).is_some();
+
+            if !starts_new_block {
+                self.state = ParserState::InIndentedParagraph { indent };
+                self.current_block = BlockBuilder::IndentedParagraph {
+                    lines: vec![trimmed.to_string()],
+                    indent,
+                };
+                return None;
+            }
         }
 
         // Check for ATX heading (# )
@@ -571,6 +645,39 @@ impl StreamingParser {
         None
     }
 
+    fn handle_in_indented_paragraph(&mut self, line: &str) -> Option<String> {
+        let trimmed = line.trim_end_matches('\n');
+
+        // Blank line completes paragraph
+        if trimmed.is_empty() {
+            return self.emit_current_block();
+        }
+
+        // Check if this might be a block starter; end paragraph before it
+        let starts_new_block = self.is_html_comment_line(trimmed)
+            || self.parse_atx_heading(trimmed).is_some()
+            || self.parse_code_fence(trimmed).is_some()
+            || self.parse_blockquote_marker(trimmed).is_some()
+            || self.is_horizontal_rule(trimmed)
+            || self.parse_list_item(trimmed).is_some()
+            || self.parse_link_definition(trimmed).is_some();
+
+        if starts_new_block {
+            let emission = self.emit_current_block();
+            let new_emission = self.handle_ready_state(line);
+            return match (emission, new_emission) {
+                (Some(e1), Some(e2)) => Some(format!("{}{}", e1, e2)),
+                (Some(e), None) | (None, Some(e)) => Some(e),
+                (None, None) => None,
+            };
+        }
+
+        if let BlockBuilder::IndentedParagraph { lines, .. } = &mut self.current_block {
+            lines.push(trimmed.to_string());
+        }
+        None
+    }
+
     fn handle_in_code_block(&mut self, line: &str) -> Option<String> {
         let trimmed = line.trim_end_matches('\n');
 
@@ -651,6 +758,7 @@ impl StreamingParser {
                     lines: Vec::new(),
                     info,
                 };
+                self.pending_dedent = Some(4);
                 return emission;
             } else {
                 // Indented content that's not a code fence - it's list continuation (e.g., multi-paragraph item)
@@ -1127,6 +1235,9 @@ impl StreamingParser {
         match block {
             BlockBuilder::None => None,
             BlockBuilder::Paragraph { lines } => Some(self.format_paragraph(&lines)),
+            BlockBuilder::IndentedParagraph { lines, indent } => {
+                Some(self.format_indented_paragraph(&lines, indent))
+            }
             BlockBuilder::CodeBlock { lines, info } => Some(self.format_code_block(&lines, &info)),
             BlockBuilder::List { items } => Some(self.format_list(&items)),
             BlockBuilder::Table {
@@ -1143,6 +1254,7 @@ impl StreamingParser {
         match block {
             BlockBuilder::None => String::new(),
             BlockBuilder::Paragraph { lines } => lines.join("\n"),
+            BlockBuilder::IndentedParagraph { lines, .. } => lines.join("\n"),
             BlockBuilder::CodeBlock { .. } => String::new(), // Code blocks don't have images
             BlockBuilder::List { items } => items
                 .iter()
@@ -1221,6 +1333,41 @@ impl StreamingParser {
 
         for segment in formatted_text.split('\n') {
             wrapped_segments.push(self.wrap_text(segment, "", ""));
+        }
+
+        format!("{}\n\n", wrapped_segments.join("\n"))
+    }
+
+    fn format_indented_paragraph(&self, lines: &[String], indent: usize) -> String {
+        let mut result = String::new();
+
+        for (i, line) in lines.iter().enumerate() {
+            let has_hard_break = line.ends_with("  ")
+                || line.ends_with("   ")
+                || line.ends_with("    ")
+                || line.ends_with('\\');
+
+            let trimmed = if line.ends_with('\\') {
+                &line[..line.len() - 1]
+            } else {
+                line.trim_end()
+            };
+
+            result.push_str(trimmed);
+
+            if has_hard_break && i < lines.len() - 1 {
+                result.push('\n');
+            } else if i < lines.len() - 1 {
+                result.push(' ');
+            }
+        }
+
+        let formatted_text = self.format_inline(&result);
+        let mut wrapped_segments: Vec<String> = Vec::new();
+        let indent_str = " ".repeat(indent);
+
+        for segment in formatted_text.split('\n') {
+            wrapped_segments.push(self.wrap_text(segment, &indent_str, &indent_str));
         }
 
         format!("{}\n\n", wrapped_segments.join("\n"))
